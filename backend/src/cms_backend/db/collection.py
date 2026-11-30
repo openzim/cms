@@ -155,6 +155,7 @@ class LibraryBookData(NamedTuple):
     filename: str
     illustration_data: str | None = None
     illustration_hex_digest: str | None = None
+    magnet_link: str | None = None
 
 
 def get_latest_books_for_collection(
@@ -186,6 +187,7 @@ def get_latest_books_for_collection(
             Collection.download_base_url,
             BookLocation.path.label("subpath"),
             BookLocation.filename,
+            BookLocation.magnet_link,
             func.coalesce(title_illustration.data, book_illustration.data).label(
                 "illustration_data"
             ),
@@ -254,6 +256,7 @@ def get_latest_books_for_collection(
                     filename=row.filename,
                     illustration_data=row.illustration_data,
                     illustration_hex_digest=row.illustration_hex_digest,
+                    magnet_link=row.magnet_link,
                 )
             )
 

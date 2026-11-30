@@ -44,6 +44,7 @@ def get_staging_books_library_data(
             Book,
             Title,
             BookLocation.filename,
+            BookLocation.magnet_link,
             func.coalesce(title_illustration.data, book_illustration.data).label(
                 "illustration_data"
             ),
@@ -95,6 +96,7 @@ def get_staging_books_library_data(
             filename=row.filename,
             illustration_data=row.illustration_data,
             illustration_hex_digest=row.illustration_hex_digest,
+            magnet_link=row.magnet_link,
         )
         for row in session.execute(stmt).all()
     ]

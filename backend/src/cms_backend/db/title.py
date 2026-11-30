@@ -16,7 +16,10 @@ from cms_backend.context import Context
 from cms_backend.db import book as db_book
 from cms_backend.db import count_from_stmt
 from cms_backend.db import illustration as db_illustration
-from cms_backend.db.book_location import create_book_target_locations
+from cms_backend.db.book_location import (
+    clear_book_magnet_links,
+    create_book_target_locations,
+)
 from cms_backend.db.collection import get_collection_by_name
 from cms_backend.db.event import create_title_modified_event
 from cms_backend.db.exceptions import RecordAlreadyExistsError, RecordDoesNotExistError
@@ -728,6 +731,9 @@ def update_title(
                 if loc.status == "target":
                     session.delete(loc)
 
+            # Collection paths changed, so existing magnet links no longer match
+            # the locations the files will be served from.
+            clear_book_magnet_links(book)
             create_book_target_locations(
                 session=session,
                 book=book,

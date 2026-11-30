@@ -28,6 +28,7 @@ from cms_backend.utils.opds import (
     DC_NAMESPACE,
     ILLUSTRATION_MIMETYPE,
     KIWIX_NAMESPACE,
+    MAGNET_MIMETYPE,
     METALINK_MIMETYPE,
     OPDS_MEDIA_TYPE,
     THUMBNAIL_MIMETYPE,
@@ -44,6 +45,8 @@ ZIM_METADATA = {
     "Publisher": "Test Publisher",
     "Date": "2025-01-01",
 }
+
+MAGNET_LINK = "magnet:?xt=urn:btih:0123456789abcdef&dn=test_en_all.zim"
 
 
 def _add_title_to_collection(
@@ -69,6 +72,7 @@ def _add_prod_book(
     warehouse: Warehouse,
     filename: str,
     create_book_location: Callable[..., BookLocation],
+    magnet: str | None = None,
 ) -> None:
     _add_title_to_collection(dbsession, collection, title, path)
     book.title = title
@@ -76,13 +80,14 @@ def _add_prod_book(
     book.has_error = False
     book.needs_file_operation = False
     book.location_kind = "prod"
-    create_book_location(
+    location = create_book_location(
         book=book,
         warehouse_id=warehouse.id,
         path=path,
         status="current",
         filename=filename,
     )
+    location.magnet_link = magnet
     dbsession.flush()
 
 
@@ -176,6 +181,7 @@ def test_get_collection_opds_xml_single_book(
         warehouse=warehouse,
         filename="test_en_all.zim",
         create_book_location=create_book_location,
+        magnet=MAGNET_LINK,
     )
 
     response = client.get(
@@ -233,6 +239,7 @@ def test_get_collection_opds_xml_single_book(
     assert acquisition_links[BITTORRENT_MIMETYPE].get("href") == (
         "https://lb.download.kiwix.org/zim/wikipedia/test_en_all.zim.torrent"
     )
+    assert acquisition_links[MAGNET_MIMETYPE].get("href") == MAGNET_LINK
     for link in acquisition_links.values():
         assert link.get("length") == str(book.size)
 
@@ -305,6 +312,7 @@ def test_get_collection_opds_xml_different_download_url_from_download_lb_host(
     )
     assert METALINK_MIMETYPE not in acquisition_links
     assert BITTORRENT_MIMETYPE not in acquisition_links
+    assert MAGNET_MIMETYPE not in acquisition_links
     for link in acquisition_links.values():
         assert link.get("length") == str(book.size)
 

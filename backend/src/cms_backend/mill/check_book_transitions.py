@@ -13,6 +13,7 @@ from cms_backend.db.models import Book, BookTransitionStatus
 from cms_backend.mill.context import Context as MillContext
 from cms_backend.utils.datetime import getnow
 from cms_backend.utils.filename import construct_download_url
+from cms_backend.utils.magnet import populate_book_magnets
 from cms_backend.utils.requests import query_api
 
 EXCLUDED_MIRROR_IDENT = "mirror.download.kiwix.org"
@@ -24,7 +25,9 @@ def _filename_without_suffix(filename: str) -> str:
 
 
 def _to_internal_url(url: str) -> str:
-    """Rewrite a public-facing URL to the internal service address, if mapped."""
+    """
+    Rewrite a public-facing URL hostname to the internal service address, if mapped.
+    """
     parts = urlsplit(url)
     internal_host = MillContext.internal_host_mapping.get(parts.hostname or "")
     if internal_host is None:
@@ -167,6 +170,7 @@ def check_book_transition(book: Book) -> bool:
         if not _available_on_enough_mirrors(book):
             logger.debug(f"Book {book.id}: not available on enough mirrors yet")
             return False
+        populate_book_magnets(book, url_transform=_to_internal_url)
         _advance_transition(
             book,
             BookTransitionStatus.CHECKING_LIBRARY,

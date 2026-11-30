@@ -56,6 +56,12 @@ def create_book_location(
     return location
 
 
+def clear_book_magnet_links(book: Book) -> None:
+    """Remove stored magnet links from every location of a book."""
+    for location in book.locations:
+        location.magnet_link = None
+
+
 def current_locations_match_targets(
     book: Book,
     target_locations: list[FileLocation],
