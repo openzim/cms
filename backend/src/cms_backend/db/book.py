@@ -15,7 +15,10 @@ from cms_backend.context import Context
 from cms_backend.db import count_from_stmt
 from cms_backend.db import illustration as db_illustration
 from cms_backend.db import title as db_title
-from cms_backend.db.book_location import create_book_target_locations
+from cms_backend.db.book_location import (
+    clear_book_magnet_links,
+    create_book_target_locations,
+)
 from cms_backend.db.exceptions import RecordDoesNotExistError
 from cms_backend.db.flavour import get_title_flavour_or_none
 from cms_backend.db.models import (
@@ -498,6 +501,7 @@ def move_book_to_destination(
         book=book,
         target_locations=target_locations,
     )
+    clear_book_magnet_links(book)
     book.events.append(
         f"{getnow()}: Book scheduled to be moved from '{book.location_kind}' to "
         f"'{destination}'"

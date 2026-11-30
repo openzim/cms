@@ -22,6 +22,7 @@ THUMBNAIL_MIMETYPE = "image/png;width=48;height=48;scale=1"
 ZIM_MIMETYPE = "application/x-zim"
 METALINK_MIMETYPE = "application/metalink4+xml"
 BITTORRENT_MIMETYPE = "application/x-bittorrent"
+MAGNET_MIMETYPE = "application/x-bittorrent;x-scheme-handler/magnet"
 ILLUSTRATION_MIMETYPE = "image/png"
 
 FEED_ID = f"urn:uuid:{uuid5(NAMESPACE_URL, 'https://cms.openzim.org/opds.xml')}"
@@ -191,6 +192,14 @@ def _append_entry(
                 mimetype=BITTORRENT_MIMETYPE,
                 length=book.size,
             )
+            if entry.magnet_link:
+                _append_link(
+                    entry_elem,
+                    ACQUISITION_REL,
+                    entry.magnet_link,
+                    mimetype=MAGNET_MIMETYPE,
+                    length=book.size,
+                )
 
     if path_prefix is not None:
         if path_prefix.endswith("/"):

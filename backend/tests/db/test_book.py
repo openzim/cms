@@ -332,6 +332,43 @@ def test_move_book_to_destination_updates_language_on_prod(
     assert set(title.language.split(",")) == {"eng", "spa"}
 
 
+def test_move_book_to_staging_clears_magnet_links(
+    dbsession: OrmSession,
+    create_title: Callable[..., Title],
+    create_book: Callable[..., Book],
+    create_book_location: Callable[..., BookLocation],
+    create_warehouse: Callable[..., Warehouse],
+    account: Account,
+):
+    create_warehouse(warehouse_id=Context.staging_warehouse_id)
+    prod_warehouse = create_warehouse()
+
+    title = create_title(name="test_en_all")
+    book = create_book(
+        name="test_en_all",
+        date="2026-01-15",
+        flavour="",
+        filename="test_en_all_2026-01.zim",
+        title_id=title.id,
+        location_kind="prod",
+    )
+    location = create_book_location(
+        book=book,
+        warehouse_id=prod_warehouse.id,
+        path="zim/test",
+        status="current",
+        filename="test_en_all_2026-01.zim",
+    )
+    location.magnet_link = "magnet:?xt=urn:btih:deadbeef"
+    dbsession.flush()
+
+    move_book_to_destination(
+        dbsession, book=book, destination="staging", author_id=account.id
+    )
+
+    assert all(loc.magnet_link is None for loc in book.locations)
+
+
 def test_update_deleted_book(
     dbsession: OrmSession, account: Account, create_book: Callable[..., Book]
 ):

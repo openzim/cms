@@ -7,14 +7,17 @@ from sqlalchemy.orm import Session as OrmSession
 from cms_backend.db.book import start_book_transition
 from cms_backend.db.models import (
     Book,
+    BookLocation,
     BookTransitionStatus,
     Collection,
     CollectionTitle,
     Title,
+    Warehouse,
 )
 from cms_backend.mill import check_book_transitions as check_book_translations_module
 from cms_backend.mill.check_book_transitions import check_book_transition
 from cms_backend.mill.context import Context as MillContext
+from cms_backend.utils import magnet as magnet_module
 from cms_backend.utils.datetime import getnow
 from cms_backend.utils.requests import Response
 
@@ -204,6 +207,71 @@ def test_available_on_enough_mirrors_requires_worldwide_mirror(
     ):
         assert check_book_transition(book) is True
     assert mock_query.call_args.args[0].startswith("http://lb-web-service.zim:80/")
+    assert book.transition_status == BookTransitionStatus.CHECKING_LIBRARY
+
+
+def test_available_on_enough_mirrors_stores_magnet_link(
+    dbsession: OrmSession,
+    create_book: Callable[..., Book],
+    create_title: Callable[..., Title],
+    create_collection: Callable[..., Collection],
+    create_collection_title: Callable[..., CollectionTitle],
+    create_book_location: Callable[..., BookLocation],
+    create_warehouse: Callable[..., Warehouse],
+):
+    warehouse = create_warehouse()
+    title = create_title(name="test_en_all")
+    collection = create_collection(
+        name="test", warehouse=warehouse, download_base_url=LB_DOWNLOAD_BASE_URL
+    )
+    create_collection_title(title=title, collection=collection, path="/zim/test")
+    book = create_book(
+        name="test_en_all", date="2026-01-15", flavour="", filename=FILENAME
+    )
+    book.title_id = title.id
+    book.location_kind = "prod"
+    book.transition_status = BookTransitionStatus.CHECKING_MIRRORS
+    book.transition_started_at = getnow()
+    location = create_book_location(
+        book=book,
+        warehouse_id=warehouse.id,
+        path="/zim/test",
+        status="current",
+        filename=FILENAME,
+    )
+    dbsession.flush()
+
+    magnet = "magnet:?xt=urn:btih:deadbeef&dn=test_en_all_2026-01.zim"
+    worldwide = [
+        {
+            "ident": "wi.mirror.driftle.ss",
+            "online": True,
+            "enabled": True,
+            "serving": "Worldwide",
+        }
+    ]
+    with (
+        patch.object(
+            MillContext,
+            "internal_host_mapping",
+            {"lb.download.kiwix.org": "lb-web-service.zim:80"},
+        ),
+        patch.object(
+            check_book_translations_module,
+            "query_api",
+            return_value=_mirrors_response(worldwide),
+        ),
+        patch.object(
+            magnet_module.requests,
+            "get",
+            return_value=Mock(status_code=200, text=magnet),
+        ) as mock_get,
+    ):
+        assert check_book_transition(book) is True
+
+    assert location.magnet_link == magnet
+    assert mock_get.call_args.args[0].endswith(".magnet")
+    assert mock_get.call_args.args[0].startswith("http://lb-web-service.zim:80/")
     assert book.transition_status == BookTransitionStatus.CHECKING_LIBRARY
 
 
