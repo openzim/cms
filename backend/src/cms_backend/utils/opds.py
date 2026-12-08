@@ -22,7 +22,7 @@ THUMBNAIL_MIMETYPE = "image/png;width=48;height=48;scale=1"
 ZIM_MIMETYPE = "application/x-zim"
 METALINK_MIMETYPE = "application/metalink4+xml"
 BITTORRENT_MIMETYPE = "application/x-bittorrent"
-MAGNET_MIMETYPE = "application/x-bittorrent;x-scheme-handler/magnet"
+MAGNET_MIMETYPE = "application/x-magnet"
 ILLUSTRATION_MIMETYPE = "image/png"
 
 FEED_ID = f"urn:uuid:{uuid5(NAMESPACE_URL, 'https://cms.openzim.org/opds.xml')}"
