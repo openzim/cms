@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
 
 """
-Populate missing magnet links of production books.
+Populate missing magnet links and ZIM digests of production books.
 
-For each matching book, the magnet link is fetched from the load-balanced
-download URL of each of its current locations (by appending ".magnet") and
-stored in the book location. Existing magnet links are only overwritten when
---force is passed.
+For each matching book, the magnet link and the md5/sha1/sha256 digests are
+read from the LB payload of the load-balanced download URL of each of its
+current locations (by appending ".lb") and stored in the book location.
+Existing values are only overwritten when --force is passed.
 
 EXAMPLES:
 
-1. Populate missing magnet links for all production books:
-   ./populate_book_magnets.py
+1. Populate missing magnet links and digests for all production books:
+   ./populate_book_lb_metadata.py
 
 2. Only for books whose filename matches a regex:
-   ./populate_book_magnets.py --filename="^wikipedia_en_all_"
+   ./populate_book_lb_metadata.py --filename="^wikipedia_en_all_"
 
 3. Only for titles whose name matches a regex:
-   ./populate_book_magnets.py --title="^wikipedia_"
+   ./populate_book_lb_metadata.py --title="^wikipedia_"
 
 4. Preview the work without fetching nor storing anything:
-   ./populate_book_magnets.py --title="^wikipedia_" --dry-run
+   ./populate_book_lb_metadata.py --title="^wikipedia_" --dry-run
 """
 
 import argparse
@@ -32,7 +32,12 @@ from sqlalchemy import select
 from cms_backend import logger
 from cms_backend.db import Session
 from cms_backend.db.models import Book, Title
-from cms_backend.utils.magnet import iter_book_lb_locations, populate_book_magnets
+from cms_backend.utils.magnet import (
+    iter_book_lb_locations,
+    location_needs_lb_metadata,
+    populate_book_lb_metadata,
+)
+from cms_backend.utils.url import to_internal_url
 
 
 def _compile_regex(value: str | None, *, name: str) -> re.Pattern[str] | None:
@@ -82,21 +87,25 @@ def main(
                 targets = [
                     (location, download_url)
                     for location, download_url in iter_book_lb_locations(book)
-                    if force or not location.magnet_link
+                    if force or location_needs_lb_metadata(location)
                 ]
                 for location, download_url in targets:
                     logger.info(
-                        f"[dry-run] Would fetch magnet link for "
-                        f"{location.full_str} from {download_url}.magnet"
+                        f"[dry-run] Would fetch magnet link and digests for "
+                        f"{location.full_str} from {download_url}.lb"
                     )
                 nb_locations_updated += len(targets)
                 nb_books_updated += int(bool(targets))
                 continue
 
             try:
-                nb_updated = populate_book_magnets(book, force=force)
+                nb_updated = populate_book_lb_metadata(
+                    book, force=force, url_transform=to_internal_url
+                )
             except Exception:
-                logger.exception(f"Failed to populate magnet links for book {book.id}")
+                logger.exception(
+                    f"Failed to populate magnet links/digests for book {book.id}"
+                )
                 session.rollback()
                 continue
 
@@ -105,7 +114,7 @@ def main(
                 nb_books_updated += 1
                 nb_locations_updated += nb_updated
                 logger.info(
-                    f"Stored {nb_updated} magnet link(s) for book {book.filename}"
+                    f"Updated {nb_updated} location(s) for book {book.filename}"
                 )
 
         if dry_run:
@@ -123,7 +132,8 @@ def main(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description=(
-            "Populate missing magnet links of production books by fetching them "
+            "Populate missing magnet links and digests of production books by "
+            "fetching them "
             "from the load-balanced download URLs."
         ),
     )
@@ -138,7 +148,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Overwrite magnet links already stored for matching books.",
+        help="Overwrite magnet links/digests already stored for matching books.",
     )
     parser.add_argument(
         "--dry-run",
@@ -158,5 +168,4 @@ if __name__ == "__main__":
     except ValueError as exc:
         logger.error(str(exc))
         sys.exit(1)
-
     logger.info("FINISH!")

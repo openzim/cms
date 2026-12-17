@@ -727,6 +727,9 @@ class BookLocation(Base):
     filename: Mapped[str]
     is_backup: Mapped[bool] = mapped_column(default=False, server_default=false())
     magnet_link: Mapped[str | None] = mapped_column(default=None)
+    md5_digest: Mapped[str | None] = mapped_column(default=None)
+    sha1_digest: Mapped[str | None] = mapped_column(default=None)
+    sha256_digest: Mapped[str | None] = mapped_column(default=None)
 
     book: Mapped[Book] = relationship(back_populates="locations", init=False)
     warehouse: Mapped[Warehouse] = relationship(init=False)

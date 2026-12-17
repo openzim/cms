@@ -168,6 +168,22 @@ def _append_entry(
     ET.SubElement(entry_elem, _atom("articleCount")).text = str(book.article_count)
     ET.SubElement(entry_elem, _atom("mediaCount")).text = str(book.media_count)
 
+    digests = [
+        (algorithm, value)
+        for algorithm, value in (
+            ("md5", entry.md5_digest),
+            ("sha1", entry.sha1_digest),
+            ("sha256", entry.sha256_digest),
+        )
+        if value
+    ]
+    if digests:
+        digests_elem = ET.SubElement(entry_elem, _kiwix("zimdigests"))
+        for algorithm, value in digests:
+            digest_elem = ET.SubElement(digests_elem, _kiwix("zimdigest"))
+            digest_elem.set("type", algorithm)
+            digest_elem.text = value
+
     if download_base_url:
         download_url = construct_download_url(download_base_url, path, filename)
         _append_link(

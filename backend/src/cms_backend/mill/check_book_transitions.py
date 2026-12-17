@@ -1,7 +1,7 @@
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 import requests
 from sqlalchemy.orm import Session as OrmSession
@@ -10,11 +10,14 @@ from cms_backend import logger
 from cms_backend.context import Context
 from cms_backend.db.book import get_books_in_transition
 from cms_backend.db.models import Book, BookTransitionStatus
-from cms_backend.mill.context import Context as MillContext
 from cms_backend.utils.datetime import getnow
 from cms_backend.utils.filename import construct_download_url
-from cms_backend.utils.magnet import populate_book_magnets
-from cms_backend.utils.requests import query_api
+from cms_backend.utils.magnet import (
+    fetch_lb_payload,
+    iter_book_lb_locations,
+    store_location_lb_metadata,
+)
+from cms_backend.utils.url import to_internal_url
 
 EXCLUDED_MIRROR_IDENT = "mirror.download.kiwix.org"
 WORLDWIDE_SERVING = "Worldwide"
@@ -22,17 +25,6 @@ WORLDWIDE_SERVING = "Worldwide"
 
 def _filename_without_suffix(filename: str) -> str:
     return filename[:-4] if filename.endswith(".zim") else filename
-
-
-def _to_internal_url(url: str) -> str:
-    """
-    Rewrite a public-facing URL hostname to the internal service address, if mapped.
-    """
-    parts = urlsplit(url)
-    internal_host = MillContext.internal_host_mapping.get(parts.hostname or "")
-    if internal_host is None:
-        return url
-    return urlunsplit(parts._replace(scheme="http", netloc=internal_host))
 
 
 def _get_download_urls(book: Book) -> list[str]:
@@ -86,31 +78,43 @@ def _mirror_serves_worldwide(mirror: dict[str, Any]) -> bool:
     )
 
 
-def _download_url_available_on_mirrors(download_url: str) -> bool:
-    response = query_api(_to_internal_url(f"{download_url}.lb"), method="GET")
-    if response.status_code != HTTPStatus.OK:
-        return False
-    return any(
-        _mirror_serves_worldwide(mirror) for mirror in response.json.get("mirrors", [])
-    )
+def _lb_payload_if_available_on_mirrors(download_url: str) -> dict[str, Any] | None:
+    """LB payload of download URL if served by a worldwide mirror, else None."""
+    payload = fetch_lb_payload(download_url, url_transform=to_internal_url)
+    if payload is None:
+        return None
+    if not any(
+        _mirror_serves_worldwide(mirror) for mirror in payload.get("mirrors", [])
+    ):
+        return None
+    return payload
 
 
 def _available_on_enough_mirrors(book: Book) -> bool:
-    """Book is available on enough mirrors (only when serving through the LB)."""
+    """Book is available on enough mirrors (only when serving through the LB).
+
+    The magnet link and digests of each location are stored from its LB payload
+    as soon as it is confirmed available.
+    """
     lb_download_urls = [
         url
         for url in _get_download_urls(book)
         if urlsplit(url).netloc == Context.download_lb_host
     ]
-    if not lb_download_urls:
-        return True
-    return all(_download_url_available_on_mirrors(url) for url in lb_download_urls)
+    lb_locations = {url: location for location, url in iter_book_lb_locations(book)}
+    for url in lb_download_urls:
+        payload = _lb_payload_if_available_on_mirrors(url)
+        if payload is None:
+            return False
+        if (location := lb_locations.get(url)) is not None:
+            store_location_lb_metadata(book, location, payload)
+    return True
 
 
 def _content_url_is_live(content_url: str) -> bool:
     try:
         response = requests.get(
-            _to_internal_url(content_url),
+            to_internal_url(content_url),
             timeout=Context.requests_timeout,
             allow_redirects=True,
         )
@@ -170,7 +174,6 @@ def check_book_transition(book: Book) -> bool:
         if not _available_on_enough_mirrors(book):
             logger.debug(f"Book {book.id}: not available on enough mirrors yet")
             return False
-        populate_book_magnets(book, url_transform=_to_internal_url)
         _advance_transition(
             book,
             BookTransitionStatus.CHECKING_LIBRARY,

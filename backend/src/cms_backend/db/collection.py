@@ -156,6 +156,9 @@ class LibraryBookData(NamedTuple):
     illustration_data: str | None = None
     illustration_hex_digest: str | None = None
     magnet_link: str | None = None
+    md5_digest: str | None = None
+    sha1_digest: str | None = None
+    sha256_digest: str | None = None
 
 
 def get_latest_books_for_collection(
@@ -188,6 +191,9 @@ def get_latest_books_for_collection(
             BookLocation.path.label("subpath"),
             BookLocation.filename,
             BookLocation.magnet_link,
+            BookLocation.md5_digest,
+            BookLocation.sha1_digest,
+            BookLocation.sha256_digest,
             func.coalesce(title_illustration.data, book_illustration.data).label(
                 "illustration_data"
             ),
@@ -257,6 +263,9 @@ def get_latest_books_for_collection(
                     illustration_data=row.illustration_data,
                     illustration_hex_digest=row.illustration_hex_digest,
                     magnet_link=row.magnet_link,
+                    md5_digest=row.md5_digest,
+                    sha1_digest=row.sha1_digest,
+                    sha256_digest=row.sha256_digest,
                 )
             )
 
