@@ -47,6 +47,11 @@ ZIM_METADATA = {
 }
 
 MAGNET_LINK = "magnet:?xt=urn:btih:0123456789abcdef&dn=test_en_all.zim"
+DIGESTS = {
+    "md5": "98ce369474f0a0c5b0ca940d4987ffc7",
+    "sha1": "c2dd150606b4c02bb4e585d1e90a31245d0a55f5",
+    "sha256": "e0cabb299ce29d7a60e0a65cab4d3e14d8e60b5995daeb60b2932bbac04e505b",
+}
 
 
 def _add_title_to_collection(
@@ -73,6 +78,7 @@ def _add_prod_book(
     filename: str,
     create_book_location: Callable[..., BookLocation],
     magnet: str | None = None,
+    digests: dict[str, str] | None = None,
 ) -> None:
     _add_title_to_collection(dbsession, collection, title, path)
     book.title = title
@@ -88,6 +94,8 @@ def _add_prod_book(
         filename=filename,
     )
     location.magnet_link = magnet
+    for algorithm, value in (digests or {}).items():
+        setattr(location, f"{algorithm}_digest", value)
     dbsession.flush()
 
 
@@ -182,6 +190,7 @@ def test_get_collection_opds_xml_single_book(
         filename="test_en_all.zim",
         create_book_location=create_book_location,
         magnet=MAGNET_LINK,
+        digests=DIGESTS,
     )
 
     response = client.get(
@@ -242,6 +251,13 @@ def test_get_collection_opds_xml_single_book(
     assert acquisition_links[MAGNET_MIMETYPE].get("href") == MAGNET_LINK
     for link in acquisition_links.values():
         assert link.get("length") == str(book.size)
+
+    digest_elems = entry.findall(
+        f"{{{KIWIX_NAMESPACE}}}zimdigests/{{{KIWIX_NAMESPACE}}}zimdigest"
+    )
+    assert [(elem.get("type"), elem.text) for elem in digest_elems] == list(
+        DIGESTS.items()
+    )
 
     thumbnail = next(link for link in links if link.get("rel") == THUMBNAIL_REL)
     assert thumbnail.get("type") == THUMBNAIL_MIMETYPE
@@ -315,6 +331,8 @@ def test_get_collection_opds_xml_different_download_url_from_download_lb_host(
     assert MAGNET_MIMETYPE not in acquisition_links
     for link in acquisition_links.values():
         assert link.get("length") == str(book.size)
+
+    assert entry.find(f"{{{KIWIX_NAMESPACE}}}zimdigests") is None
 
     thumbnail = next(link for link in links if link.get("rel") == THUMBNAIL_REL)
     assert thumbnail.get("type") == THUMBNAIL_MIMETYPE

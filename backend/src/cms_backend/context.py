@@ -37,6 +37,19 @@ def _parse_custom_language_codes(language_code: str | None) -> list[str]:
     return codes
 
 
+def _parse_internal_host_mapping(value: str) -> dict[str, str]:
+    """Parse the INTERNAL_HOST_MAPPING env var into a public->internal host dict.
+
+    Expected format: "public.host:internal.host,other.host:other.internal".
+    """
+    mapping: dict[str, str] = {}
+    for entry in value.split(","):
+        public_host, separator, internal_host = entry.strip().partition(":")
+        if separator and public_host.strip() and internal_host.strip():
+            mapping[public_host.strip()] = internal_host.strip()
+    return mapping
+
+
 def _validate_language_codes(language_codes: list[str]) -> list[str]:
     for code in language_codes:
         if pycountry.languages.get(alpha_3=code) is None:  # pyright: ignore[reportUnknownMemberType]
@@ -230,3 +243,8 @@ class Context:
     app_build_stores: ClassVar[list[str]] = os.getenv(
         "APP_BUILD_STORES", default="android,apple"
     ).split(",")
+
+    # Map public-facing hostnames to internal service hostnames.
+    internal_host_mapping: ClassVar[dict[str, str]] = _parse_internal_host_mapping(
+        os.getenv("INTERNAL_HOST_MAPPING", "")
+    )

@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 from sqlalchemy.orm import Session as OrmSession
 
+from cms_backend.context import Context
 from cms_backend.db.book import start_book_transition
 from cms_backend.db.models import (
     Book,
@@ -16,7 +17,6 @@ from cms_backend.db.models import (
 )
 from cms_backend.mill import check_book_transitions as check_book_translations_module
 from cms_backend.mill.check_book_transitions import check_book_transition
-from cms_backend.mill.context import Context as MillContext
 from cms_backend.utils import magnet as magnet_module
 from cms_backend.utils.datetime import getnow
 from cms_backend.utils.requests import Response
@@ -54,10 +54,12 @@ def _make_book_in_transition(
 
 
 def _mirrors_response(
-    mirrors: list[dict[str, Any]], status_code: int = 200
+    mirrors: list[dict[str, Any]], status_code: int = 200, **fields: Any
 ) -> Response:
     return Response(
-        status_code=status_code, success=status_code == 200, json={"mirrors": mirrors}
+        status_code=status_code,
+        success=status_code == 200,
+        json={**fields, "mirrors": mirrors},
     )
 
 
@@ -134,7 +136,7 @@ def test_available_on_enough_mirrors_skipped_without_load_balancer(
         status=BookTransitionStatus.CHECKING_MIRRORS,
     )
 
-    with patch.object(check_book_translations_module, "query_api") as mock_query:
+    with patch.object(magnet_module, "query_api") as mock_query:
         assert check_book_transition(book) is True
     mock_query.assert_not_called()
     assert book.transition_status == BookTransitionStatus.CHECKING_LIBRARY
@@ -172,12 +174,12 @@ def test_available_on_enough_mirrors_requires_worldwide_mirror(
     ]
     with (
         patch.object(
-            MillContext,
+            Context,
             "internal_host_mapping",
             {"lb.download.kiwix.org": "lb-web-service.zim:80"},
         ),
         patch.object(
-            check_book_translations_module,
+            magnet_module,
             "query_api",
             return_value=_mirrors_response(mirrors),
         ),
@@ -195,12 +197,12 @@ def test_available_on_enough_mirrors_requires_worldwide_mirror(
     ]
     with (
         patch.object(
-            MillContext,
+            Context,
             "internal_host_mapping",
             {"lb.download.kiwix.org": "lb-web-service.zim:80"},
         ),
         patch.object(
-            check_book_translations_module,
+            magnet_module,
             "query_api",
             return_value=_mirrors_response(worldwide),
         ) as mock_query,
@@ -210,7 +212,7 @@ def test_available_on_enough_mirrors_requires_worldwide_mirror(
     assert book.transition_status == BookTransitionStatus.CHECKING_LIBRARY
 
 
-def test_available_on_enough_mirrors_stores_magnet_link(
+def test_available_on_enough_mirrors_stores_magnet_link_and_digests(
     dbsession: OrmSession,
     create_book: Callable[..., Book],
     create_title: Callable[..., Title],
@@ -242,6 +244,9 @@ def test_available_on_enough_mirrors_stores_magnet_link(
     dbsession.flush()
 
     magnet = "magnet:?xt=urn:btih:deadbeef&dn=test_en_all_2026-01.zim"
+    md5 = "270b531d91d9294a71e791a48e687735"
+    sha1 = "7ef265b448ca125a41d42b1a1457ba22de35d162"
+    sha256 = "c47a5b4d9fce51598f5008c2046eb9f42aa5194ec1b25592a6514efccec93561"
     worldwide = [
         {
             "ident": "wi.mirror.driftle.ss",
@@ -252,26 +257,29 @@ def test_available_on_enough_mirrors_stores_magnet_link(
     ]
     with (
         patch.object(
-            MillContext,
+            Context,
             "internal_host_mapping",
             {"lb.download.kiwix.org": "lb-web-service.zim:80"},
         ),
         patch.object(
-            check_book_translations_module,
+            magnet_module,
             "query_api",
-            return_value=_mirrors_response(worldwide),
-        ),
-        patch.object(
-            magnet_module.requests,
-            "get",
-            return_value=Mock(status_code=200, text=magnet),
-        ) as mock_get,
+            return_value=_mirrors_response(
+                worldwide, magnet=magnet, md5=md5, sha1=sha1, sha256=sha256
+            ),
+        ) as mock_query,
     ):
         assert check_book_transition(book) is True
 
+    # Everything comes from the single LB payload used for the mirrors check
+    mock_query.assert_called_once()
+    lb_url = mock_query.call_args.args[0]
+    assert lb_url.startswith("http://lb-web-service.zim:80/")
+    assert lb_url.endswith(f"/zim/test/{FILENAME}.lb")
     assert location.magnet_link == magnet
-    assert mock_get.call_args.args[0].endswith(".magnet")
-    assert mock_get.call_args.args[0].startswith("http://lb-web-service.zim:80/")
+    assert location.md5_digest == md5
+    assert location.sha1_digest == sha1
+    assert location.sha256_digest == sha256
     assert book.transition_status == BookTransitionStatus.CHECKING_LIBRARY
 
 
@@ -293,7 +301,7 @@ def test_live_in_library_requires_live_content(
 
     with (
         patch.object(
-            MillContext,
+            Context,
             "internal_host_mapping",
             {"browse.library.kiwix.org": "prod-kiwix-browse-frontend-service.zim:80"},
         ),
@@ -309,7 +317,7 @@ def test_live_in_library_requires_live_content(
     mock_requests = Mock(**{"get.return_value": Mock(status_code=200)})
     with (
         patch.object(
-            MillContext,
+            Context,
             "internal_host_mapping",
             {"browse.library.kiwix.org": "prod-kiwix-browse-frontend-service.zim:80"},
         ),
@@ -351,12 +359,12 @@ def test_transition_check_uses_internal_host_with_custom_port(
 
     with (
         patch.object(
-            MillContext,
+            Context,
             "internal_host_mapping",
             {"lb.download.kiwix.org": "lb-web-service.zim:8080"},
         ),
         patch.object(
-            check_book_translations_module,
+            magnet_module,
             "query_api",
             return_value=_mirrors_response(worldwide),
         ) as mock_query,
