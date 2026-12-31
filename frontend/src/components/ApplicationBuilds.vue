@@ -33,6 +33,18 @@
 
           <div class="d-flex flex-wrap align-center ga-2 ms-auto">
             <v-btn
+              v-if="canBuild && enabled && build.status === 'failure'"
+              size="small"
+              variant="outlined"
+              color="primary"
+              prepend-icon="mdi-refresh"
+              :disabled="hasOngoing || retryingBuildId !== null"
+              :loading="retryingBuildId === build.id"
+              @click="requestRetry(build)"
+            >
+              Retry
+            </v-btn>
+            <v-btn
               v-if="build.pr_url"
               size="small"
               variant="outlined"
@@ -65,7 +77,7 @@
               {{ build.run_url ? 'Workflow run' : 'Actions' }}
             </v-btn>
             <v-btn
-              v-if="build.events.length > 0 || build.phase"
+              v-if="build.events.length > 0 || (isOngoing(build) && build.phase)"
               size="x-small"
               variant="text"
               :icon="isExpanded(build.id) ? 'mdi-chevron-up' : 'mdi-chevron-down'"
@@ -80,7 +92,7 @@
         <v-expand-transition>
           <div v-if="isExpanded(build.id)" :id="`build-details-${build.id}`" class="px-2 pb-2">
             <EventsList v-if="build.events.length > 0" :events="build.events" />
-            <div v-if="build.phase" class="d-flex align-center ga-2">
+            <div v-if="isOngoing(build) && build.phase" class="d-flex align-center ga-2">
               <v-progress-circular indeterminate size="12" width="2" />
               <span class="text-body-small">{{ phaseLabel(build.phase) }}</span>
               <span v-if="build.phase_started_at" class="text-body-small text-medium-emphasis">
@@ -111,6 +123,26 @@
           This will start a new build of <strong>{{ name }}</strong> for
           <strong>{{ storeLabel(store) }}</strong
           >. The build runs in CI and may take several minutes to complete.
+        </p>
+      </template>
+    </ConfirmDialog>
+
+    <ConfirmDialog
+      v-model="showRetryDialog"
+      title="Retry failed build?"
+      confirm-text="Retry build"
+      confirm-color="primary"
+      icon="mdi-refresh"
+      icon-color="primary"
+      @confirm="confirmRetry"
+    >
+      <template #content>
+        <p>
+          This will retry build <strong>v{{ buildToRetry?.content_version }}</strong> of
+          <strong>{{ name }}</strong> for <strong>{{ storeLabel(store) }}</strong
+          ><span v-if="buildToRetry?.phase">
+            starting from <strong>{{ phaseLabel(buildToRetry.phase) }}</strong></span
+          >.
         </p>
       </template>
     </ConfirmDialog>
@@ -182,7 +214,10 @@ const notificationStore = useNotificationStore()
 const builds = ref<ApplicationBuild[]>([])
 const errors = ref<string[]>([])
 const building = ref(false)
+const retryingBuildId = ref<string | null>(null)
 const showConfirmDialog = ref(false)
+const showRetryDialog = ref(false)
+const buildToRetry = ref<ApplicationBuild | null>(null)
 const showDuplicateDialog = ref(false)
 const duplicateBuild = ref<ApplicationBuild | null>(null)
 const expandedBuilds = ref<Set<string>>(new Set())
@@ -357,6 +392,29 @@ const confirmDuplicateBuild = async () => {
     await build()
   } finally {
     building.value = false
+  }
+}
+
+const requestRetry = (target: ApplicationBuild) => {
+  buildToRetry.value = target
+  showRetryDialog.value = true
+}
+
+const confirmRetry = async () => {
+  if (!buildToRetry.value) return
+  const targetId = buildToRetry.value.id
+  retryingBuildId.value = targetId
+  try {
+    const result = await appBuildStore.retryBuild(targetId)
+    if (result) {
+      await load()
+      schedulePoll()
+    } else {
+      notificationStore.showErrors(appBuildStore.errors)
+    }
+  } finally {
+    retryingBuildId.value = null
+    buildToRetry.value = null
   }
 }
 

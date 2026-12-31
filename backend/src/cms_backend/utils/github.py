@@ -224,6 +224,15 @@ class GitHubClient:
             )
         return response.json
 
+    def _parse_info_json(
+        self, *, file_data: dict[str, Any], path: str, repo: str
+    ) -> dict[str, Any]:
+        try:
+            raw = base64.b64decode(file_data["content"]).decode("utf-8")
+            return cast(dict[str, Any], json.loads(raw))
+        except (KeyError, UnicodeDecodeError, binascii.Error, ValueError) as exc:
+            raise ValueError(f"Unable to read '{path}' in '{repo}'") from exc
+
     def create_app_build_pull_request(
         self,
         *,
@@ -242,11 +251,7 @@ class GitHubClient:
         file_data = self.get_file(repo=config.repo, path=path, ref=config.branch)
         if file_data is None:
             raise ValueError(f"Unable to find '{path}' in '{config.repo}'")
-        try:
-            raw = base64.b64decode(file_data["content"]).decode("utf-8")
-            info = cast(dict[str, Any], json.loads(raw))
-        except (KeyError, UnicodeDecodeError, binascii.Error, ValueError) as exc:
-            raise ValueError(f"Unable to read '{path}' in '{config.repo}'") from exc
+        info = self._parse_info_json(file_data=file_data, path=path, repo=config.repo)
 
         current_url = info.get("zim_url")
         if not isinstance(current_url, str) or not current_url:
@@ -264,24 +269,55 @@ class GitHubClient:
                 pr_url=None,
             )
 
-        if not self.create_branch(repo=config.repo, branch=branch, sha=base_sha):
-            logger.info(f"Branch '{branch}' already exists in '{config.repo}'")
-
-        info["zim_url"] = new_url
-        self.put_file(
-            repo=config.repo,
-            path=path,
-            content=json.dumps(info, indent=2) + "\n",
-            message=f"Build {app_name} {content_version}",
-            branch=branch,
-            sha=file_data.get("sha"),
-        )
-
         owner = config.repo.split("/", 1)[0]
         head = f"{owner}:{branch}"
-        pull = self.find_open_pull_request(
-            repo=config.repo, head=head, base=config.branch
+
+        pull: dict[str, Any] | None = None
+        branch_created = self.create_branch(
+            repo=config.repo, branch=branch, sha=base_sha
         )
+        if not branch_created:
+            logger.info(f"Branch '{branch}' already exists in '{config.repo}'")
+            pull = self.find_open_pull_request(
+                repo=config.repo, head=head, base=config.branch
+            )
+            if pull is not None:
+                return AppBuildPullRequestResult(
+                    branch=branch,
+                    base_sha=base_sha,
+                    pr_number=int(pull["number"]),
+                    pr_url=str(pull["html_url"]),
+                )
+
+        target_file_data = file_data
+        branch_url = current_url
+        if not branch_created:
+            branch_file_data = self.get_file(repo=config.repo, path=path, ref=branch)
+            if branch_file_data is not None:
+                target_file_data = branch_file_data
+                branch_info = self._parse_info_json(
+                    file_data=branch_file_data, path=path, repo=config.repo
+                )
+                branch_zim_url = branch_info.get("zim_url")
+                if isinstance(branch_zim_url, str):
+                    branch_url = branch_zim_url
+                info = branch_info
+
+        if branch_url != new_url:
+            info["zim_url"] = new_url
+            self.put_file(
+                repo=config.repo,
+                path=path,
+                content=json.dumps(info, indent=2) + "\n",
+                message=f"Build {app_name} {content_version}",
+                branch=branch,
+                sha=target_file_data.get("sha"),
+            )
+
+        if branch_created:
+            pull = self.find_open_pull_request(
+                repo=config.repo, head=head, base=config.branch
+            )
         if pull is None:
             pull = self.create_pull_request(
                 repo=config.repo,
@@ -365,6 +401,18 @@ class GitHubClient:
         )
         return response.status_code == HTTPStatus.ACCEPTED
 
+    def rerun_failed_jobs(self, *, repo: str, run_id: int) -> None:
+        response = query_api(
+            method="POST",
+            url=f"{self._repo_url(repo)}/actions/runs/{run_id}/rerun-failed-jobs",
+            headers=self._headers,
+        )
+        if response.status_code not in (HTTPStatus.CREATED, HTTPStatus.ACCEPTED):
+            raise ValueError(
+                f"Failed to rerun failed jobs for workflow run {run_id} in '{repo}' "
+                f"(HTTP {response.status_code}): {response.json.get('message')}"
+            )
+
     def merge_pull_request(self, *, repo: str, number: int, sha: str) -> bool:
         response = query_api(
             method="PUT",
@@ -441,6 +489,71 @@ class GitHubClient:
             )
         return response.json
 
+    def get_release_by_tag(self, *, repo: str, tag: str) -> dict[str, Any] | None:
+        response = query_api(
+            method="GET",
+            url=f"{self._repo_url(repo)}/releases/tags/{tag}",
+            headers=self._headers,
+        )
+        if response.status_code == HTTPStatus.NOT_FOUND:
+            return None
+        if response.status_code != HTTPStatus.OK:
+            raise ValueError(
+                f"Unable to fetch release '{tag}' in '{repo}' "
+                f"(HTTP {response.status_code}): {response.json.get('message')}"
+            )
+        return response.json
+
+    def claim_tag(
+        self,
+        *,
+        repo: str,
+        app_name: str,
+        content_version: str,
+        sha: str,
+    ) -> str:
+        """Create and return the next free tag pointing at sha."""
+        base_tag = get_tag_prefix(app_name=app_name, content_version=content_version)
+        for build_number in range(100):
+            tag = f"{base_tag}.{build_number}"
+            if not self.create_tag(repo=repo, tag=tag, sha=sha):
+                continue
+            logger.info(f"Created tag '{tag}' for release on {repo}.")
+            return tag
+        raise ValueError(f"Unable to find a free tag for '{base_tag}'")
+
+    def ensure_release(
+        self,
+        *,
+        repo: str,
+        tag: str,
+        sha: str,
+        app_name: str,
+        content_version: str,
+        workflow: str = "",
+    ) -> AppBuildResult:
+        """Return the existing release for tag, or create it if absent."""
+        release = self.get_release_by_tag(repo=repo, tag=tag)
+        if release is None:
+            release = self.create_release(
+                repo=repo,
+                tag=tag,
+                sha=sha,
+                app_name=app_name,
+                content_version=content_version,
+            )
+            logger.info(f"Created release for '{tag}' on {repo}")
+        else:
+            logger.info(f"Reusing existing release for '{tag}' on {repo}")
+        return AppBuildResult(
+            tag=tag,
+            commit_sha=sha,
+            release_id=release["id"],
+            release_url=release["html_url"],
+            repository=repo,
+            workflow=workflow,
+        )
+
     def create_release_on_sha(
         self,
         *,
@@ -451,29 +564,28 @@ class GitHubClient:
         workflow: str = "",
     ) -> AppBuildResult:
         """Create the next free tag pointing at sha and its release."""
-        base_tag = get_tag_prefix(app_name=app_name, content_version=content_version)
-        for build_number in range(100):
-            tag = f"{base_tag}.{build_number}"
-            if not self.create_tag(repo=repo, tag=tag, sha=sha):
-                continue
-            logger.info(f"Created tag '{tag}' for release on {repo}.")
-            release = self.create_release(
-                repo=repo,
-                tag=tag,
-                sha=sha,
-                app_name=app_name,
-                content_version=content_version,
-            )
-            logger.info(f"Created release for '{tag}' on {repo}")
-            return AppBuildResult(
-                tag=tag,
-                commit_sha=sha,
-                release_id=release["id"],
-                release_url=release["html_url"],
-                repository=repo,
-                workflow=workflow,
-            )
-        raise ValueError(f"Unable to find a free tag for '{base_tag}'")
+        tag = self.claim_tag(
+            repo=repo,
+            app_name=app_name,
+            content_version=content_version,
+            sha=sha,
+        )
+        release = self.create_release(
+            repo=repo,
+            tag=tag,
+            sha=sha,
+            app_name=app_name,
+            content_version=content_version,
+        )
+        logger.info(f"Created release for '{tag}' on {repo}")
+        return AppBuildResult(
+            tag=tag,
+            commit_sha=sha,
+            release_id=release["id"],
+            release_url=release["html_url"],
+            repository=repo,
+            workflow=workflow,
+        )
 
     def publish(
         self, *, store: str, app_name: str, content_version: str

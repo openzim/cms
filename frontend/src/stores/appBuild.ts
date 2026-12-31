@@ -59,5 +59,18 @@ export const useAppBuildStore = defineStore('appBuild', () => {
     }
   }
 
-  return { errors, fetchBuilds, checkBuild, build }
+  const retryBuild = async (buildId: string): Promise<ApplicationBuild | null> => {
+    const service = await authStore.getApiService('app-builds')
+    try {
+      const response = await service.post<null, ApplicationBuild>(`/${buildId}/retry`)
+      errors.value = []
+      return response
+    } catch (_error) {
+      console.error('Failed to retry build', _error)
+      errors.value = translateErrors(_error as ErrorResponse)
+      return null
+    }
+  }
+
+  return { errors, fetchBuilds, checkBuild, build, retryBuild }
 })

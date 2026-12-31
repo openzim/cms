@@ -1,7 +1,7 @@
 import base64
 import json
 from http import HTTPStatus
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -232,3 +232,253 @@ def test_get_tag_prefix(app_name: str, content_version: str, expected: str):
     assert (
         get_tag_prefix(app_name=app_name, content_version=content_version) == expected
     )
+
+
+def test_create_app_build_pull_request_reuses_existing_open_pr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = _info_json("phet_mul_all_2026-05.zim")
+
+    def fake_query_api(url: str, method: str = "get", **_kwargs: Any) -> Response:
+        if method.upper() == "GET" and url.endswith("/commits/main"):
+            return _response(HTTPStatus.OK, {"sha": "base-sha"})
+        if method.upper() == "GET" and url.endswith("/contents/phet/info.json"):
+            return _response(
+                HTTPStatus.OK,
+                {
+                    "content": base64.b64encode(current.encode()).decode(),
+                    "sha": "base-file-sha",
+                },
+            )
+        if method.upper() == "POST" and url.endswith("/git/refs"):
+            return _response(HTTPStatus.UNPROCESSABLE_ENTITY)
+        if method.upper() == "GET" and url.endswith("/pulls"):
+            return Response(
+                status_code=HTTPStatus.OK,
+                success=True,
+                json=cast(
+                    Any,
+                    [
+                        {
+                            "number": 11,
+                            "html_url": "https://github.test/pull/11",
+                            "head": {"ref": "cms/app-build-test"},
+                        }
+                    ],
+                ),
+            )
+        raise AssertionError(f"Unexpected call: {method} {url}")
+
+    monkeypatch.setattr("cms_backend.utils.github.query_api", fake_query_api)
+
+    result = GitHubClient().create_app_build_pull_request(
+        store="android",
+        app_name="phet",
+        content_version="2026-08",
+        zim_filename="phet_mul_all_2026-08.zim",
+        branch="cms/app-build-test",
+        build_id="build-id",
+    )
+
+    assert result.pr_number == 11
+    assert result.pr_url == "https://github.test/pull/11"
+
+
+def test_create_app_build_pull_request_skips_put_when_branch_already_updated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_info = _info_json("phet_mul_all_2026-05.zim")
+    branch_info = _info_json("phet_mul_all_2026-08.zim")
+
+    def fake_query_api(url: str, method: str = "get", **kwargs: Any) -> Response:
+        if method.upper() == "GET" and url.endswith("/commits/main"):
+            return _response(HTTPStatus.OK, {"sha": "base-sha"})
+        if method.upper() == "GET" and url.endswith("/contents/phet/info.json"):
+            ref = kwargs.get("params", {}).get("ref")
+            if ref == "main":
+                return _response(
+                    HTTPStatus.OK,
+                    {
+                        "content": base64.b64encode(base_info.encode()).decode(),
+                        "sha": "base-file-sha",
+                    },
+                )
+            if ref == "cms/app-build-test":
+                return _response(
+                    HTTPStatus.OK,
+                    {
+                        "content": base64.b64encode(branch_info.encode()).decode(),
+                        "sha": "branch-file-sha",
+                    },
+                )
+        if method.upper() == "POST" and url.endswith("/git/refs"):
+            return _response(HTTPStatus.UNPROCESSABLE_ENTITY)
+        if method.upper() == "GET" and url.endswith("/pulls"):
+            return _response(HTTPStatus.OK, {})
+        if method.upper() == "POST" and url.endswith("/pulls"):
+            return _response(
+                HTTPStatus.CREATED,
+                {"number": 12, "html_url": "https://github.test/pull/12"},
+            )
+        raise AssertionError(f"Unexpected call: {method} {url}")
+
+    monkeypatch.setattr("cms_backend.utils.github.query_api", fake_query_api)
+
+    result = GitHubClient().create_app_build_pull_request(
+        store="android",
+        app_name="phet",
+        content_version="2026-08",
+        zim_filename="phet_mul_all_2026-08.zim",
+        branch="cms/app-build-test",
+        build_id="build-id",
+    )
+
+    assert result.pr_number == 12
+
+
+def test_create_app_build_pull_request_uses_branch_sha_when_branch_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_info = _info_json("phet_mul_all_2026-05.zim")
+    branch_info = _info_json("phet_mul_all_2026-06.zim")
+    put_payloads: list[dict[str, Any]] = []
+
+    def fake_query_api(url: str, method: str = "get", **kwargs: Any) -> Response:
+        if method.upper() == "GET" and url.endswith("/commits/main"):
+            return _response(HTTPStatus.OK, {"sha": "base-sha"})
+        if method.upper() == "GET" and url.endswith("/contents/phet/info.json"):
+            ref = kwargs.get("params", {}).get("ref")
+            if ref == "main":
+                return _response(
+                    HTTPStatus.OK,
+                    {
+                        "content": base64.b64encode(base_info.encode()).decode(),
+                        "sha": "base-file-sha",
+                    },
+                )
+            if ref == "cms/app-build-test":
+                return _response(
+                    HTTPStatus.OK,
+                    {
+                        "content": base64.b64encode(branch_info.encode()).decode(),
+                        "sha": "branch-file-sha",
+                    },
+                )
+        if method.upper() == "POST" and url.endswith("/git/refs"):
+            return _response(HTTPStatus.UNPROCESSABLE_ENTITY)
+        if method.upper() == "GET" and url.endswith("/pulls"):
+            return _response(HTTPStatus.OK, {})
+        if method.upper() == "PUT" and url.endswith("/contents/phet/info.json"):
+            put_payloads.append(kwargs["payload"])
+            return _response(HTTPStatus.OK)
+        if method.upper() == "POST" and url.endswith("/pulls"):
+            return _response(
+                HTTPStatus.CREATED,
+                {"number": 13, "html_url": "https://github.test/pull/13"},
+            )
+        raise AssertionError(f"Unexpected call: {method} {url}")
+
+    monkeypatch.setattr("cms_backend.utils.github.query_api", fake_query_api)
+
+    result = GitHubClient().create_app_build_pull_request(
+        store="android",
+        app_name="phet",
+        content_version="2026-08",
+        zim_filename="phet_mul_all_2026-08.zim",
+        branch="cms/app-build-test",
+        build_id="build-id",
+    )
+
+    assert result.pr_number == 13
+    assert len(put_payloads) == 1
+    assert put_payloads[0]["sha"] == "branch-file-sha"
+
+
+def test_ensure_release_reuses_existing_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_query_api(url: str, method: str = "get", **_kwargs: Any) -> Response:
+        if method.upper() == "GET" and url.endswith("/releases/tags/phet_2026.05.0"):
+            return _response(
+                HTTPStatus.OK,
+                {"id": 99, "html_url": "https://github.test/release/99"},
+            )
+        raise AssertionError(f"Unexpected call: {method} {url}")
+
+    monkeypatch.setattr("cms_backend.utils.github.query_api", fake_query_api)
+
+    result = GitHubClient().ensure_release(
+        repo="kiwix/kiwix-android-branded",
+        tag="phet_2026.05.0",
+        sha="mergedsha",
+        app_name="phet",
+        content_version="2026-05",
+        workflow="cd.yml",
+    )
+
+    assert result.release_id == 99
+    assert result.release_url == "https://github.test/release/99"
+
+
+def test_ensure_release_creates_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_query_api(url: str, method: str = "get", **_kwargs: Any) -> Response:
+        if method.upper() == "GET" and url.endswith("/releases/tags/phet_2026.05.0"):
+            return _response(HTTPStatus.NOT_FOUND)
+        if method.upper() == "POST" and url.endswith("/releases"):
+            return _response(
+                HTTPStatus.CREATED,
+                {"id": 100, "html_url": "https://github.test/release/100"},
+            )
+        raise AssertionError(f"Unexpected call: {method} {url}")
+
+    monkeypatch.setattr("cms_backend.utils.github.query_api", fake_query_api)
+
+    result = GitHubClient().ensure_release(
+        repo="kiwix/kiwix-android-branded",
+        tag="phet_2026.05.0",
+        sha="mergedsha",
+        app_name="phet",
+        content_version="2026-05",
+        workflow="cd.yml",
+    )
+
+    assert result.release_id == 100
+    assert result.release_url == "https://github.test/release/100"
+
+
+def test_rerun_failed_jobs_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called: list[tuple[str, str]] = []
+
+    def fake_query_api(url: str, method: str = "get", **_kwargs: Any) -> Response:
+        called.append((method.upper(), url))
+        return _response(HTTPStatus.CREATED)
+
+    monkeypatch.setattr("cms_backend.utils.github.query_api", fake_query_api)
+
+    GitHubClient().rerun_failed_jobs(repo="kiwix/kiwix-android-branded", run_id=77)
+
+    assert called == [
+        (
+            "POST",
+            (
+                "https://api.github.test/repos/kiwix/kiwix-android-branded"
+                "/actions/runs/77/rerun-failed-jobs"
+            ),
+        )
+    ]
+
+
+def test_rerun_failed_jobs_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_query_api(url: str, method: str = "get", **_kwargs: Any) -> Response:  # noqa: ARG001
+        return _response(HTTPStatus.FORBIDDEN, {"message": "Resource not accessible"})
+
+    monkeypatch.setattr("cms_backend.utils.github.query_api", fake_query_api)
+
+    with pytest.raises(ValueError, match="Failed to rerun failed jobs"):
+        GitHubClient().rerun_failed_jobs(repo="kiwix/kiwix-android-branded", run_id=77)

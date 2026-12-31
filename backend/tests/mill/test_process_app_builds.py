@@ -88,4 +88,4 @@ def test_process_app_builds_fails_on_error(
 
     refreshed = get_build(dbsession, build_id=build_id)
     assert refreshed.status == "failure"
-    assert refreshed.phase is None
+    assert refreshed.phase == AppBuildPhase.CHECKS.value

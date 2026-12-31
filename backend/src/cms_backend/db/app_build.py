@@ -272,7 +272,6 @@ def cancel_app_build(
 
 def fail_app_build(build: ApplicationBuild, message: str) -> None:
     phase = build.phase
-    build.phase = None
     build.phase_started_at = None
     build.status = "failure"
     build.error = message
@@ -282,6 +281,97 @@ def fail_app_build(build: ApplicationBuild, message: str) -> None:
         f"{_app_build_label(build)} failed during phase "
         f"'{phase or 'none'}': {message}" + (f" - {url}" if url else "")
     )
+
+
+def _resolve_retry_phase(build: ApplicationBuild) -> AppBuildPhase:
+    if build.phase is not None:
+        return AppBuildPhase(build.phase)
+    if build.release_id is not None:
+        return AppBuildPhase.BUILDING
+    if build.merge_commit_sha:
+        return AppBuildPhase.RELEASE
+    if build.pr_number is not None:
+        return AppBuildPhase.CHECKS
+    return AppBuildPhase.REQUESTED
+
+
+def retry_app_build(
+    session: OrmSession,
+    build: ApplicationBuild,
+    *,
+    retried_by: Account,
+) -> ApplicationBuild:
+    """Retry a failed build from the phase where it failed."""
+    resume_phase = _resolve_retry_phase(build)
+
+    if resume_phase in {AppBuildPhase.CHECKS, AppBuildPhase.MERGE}:
+        if build.pr_number is None:
+            raise ValueError(
+                "Cannot retry build: build has no pull request. "
+                "Please start a new build."
+            )
+        pull = github_client.get_pull_request(
+            repo=build.repository, number=build.pr_number
+        )
+        if (
+            pull is not None
+            and pull.get("state") == "closed"
+            and not pull.get("merged")
+        ):
+            raise ValueError(
+                "Cannot retry build: pull request was closed without merging. "
+                "Please start a new build."
+            )
+    elif resume_phase == AppBuildPhase.RELEASE:
+        if build.release_id is None and not build.merge_commit_sha:
+            raise ValueError(
+                "Cannot retry build: build has no merged commit. "
+                "Please start a new build."
+            )
+    elif resume_phase == AppBuildPhase.BUILDING:
+        run: dict[str, Any] | None = None
+        if build.run_id is not None:
+            run = github_client.get_workflow_run(
+                repo=build.repository, run_id=build.run_id
+            )
+        elif build.tag and build.merge_commit_sha:
+            run = github_client.get_run_for_build(
+                repo=build.repository,
+                workflow=build.workflow,
+                tag=build.tag,
+                commit_sha=build.merge_commit_sha,
+            )
+            if run is not None:
+                build.run_id = run.get("id")
+                build.run_url = run.get("html_url")
+
+        if (
+            run is not None
+            and run.get("status") == "completed"
+            and run.get("conclusion") != "success"
+        ):
+            run_id = cast(int, run["id"])
+            github_client.rerun_failed_jobs(repo=build.repository, run_id=run_id)
+            logger.info(
+                f"{_app_build_label(build)} triggered rerun of failed jobs "
+                f"for workflow run {run_id}"
+            )
+
+    now = getnow()
+    build.phase = resume_phase.value
+    build.phase_started_at = now
+    build.status = "pending" if resume_phase == AppBuildPhase.REQUESTED else "running"
+    build.error = None
+    build.events.append(
+        f"{now}: Retry requested by {retried_by.display_name} "
+        f"(resuming from {resume_phase.value})"
+    )
+    logger.info(
+        f"{_app_build_label(build)} retry requested by {retried_by.display_name} "
+        f"(resuming from '{resume_phase.value}')"
+    )
+    session.flush()
+    return build
 
 
 def _record_merged(build: ApplicationBuild, pull: dict[str, Any]) -> None:
@@ -313,6 +403,10 @@ def _process_checks(build: ApplicationBuild) -> None:
     if pull.get("merged"):
         _record_merged(build, pull)
         _set_phase(build, AppBuildPhase.RELEASE)
+        return
+
+    if pull.get("state") == "closed":
+        fail_app_build(build, "Pull request was closed without merging")
         return
 
     head = cast(dict[str, Any], pull.get("head") or {})
@@ -370,6 +464,10 @@ def _process_merge(build: ApplicationBuild) -> None:
         _set_phase(build, AppBuildPhase.RELEASE)
         return
 
+    if pull.get("state") == "closed":
+        fail_app_build(build, "Pull request was closed without merging")
+        return
+
     head = cast(dict[str, Any], pull.get("head") or {})
     head_sha = head.get("sha")
     if not isinstance(head_sha, str) or not head_sha:
@@ -423,6 +521,14 @@ def _process_merge(build: ApplicationBuild) -> None:
 
 
 def _process_release(build: ApplicationBuild) -> None:
+    if build.release_id is not None:
+        logger.info(
+            f"{_app_build_label(build)} release '{build.tag}' already exists "
+            f"(id {build.release_id}); moving to building phase"
+        )
+        _set_phase(build, AppBuildPhase.BUILDING)
+        return
+
     if not build.merge_commit_sha:
         fail_app_build(build, "Build has no merged commit")
         return
@@ -432,11 +538,19 @@ def _process_release(build: ApplicationBuild) -> None:
         f"commit {build.merge_commit_sha}"
     )
     try:
-        result = github_client.create_release_on_sha(
+        if not build.tag:
+            build.tag = github_client.claim_tag(
+                repo=build.repository,
+                app_name=build.app_name,
+                content_version=build.content_version,
+                sha=build.merge_commit_sha,
+            )
+        result = github_client.ensure_release(
             repo=build.repository,
+            tag=build.tag,
+            sha=build.merge_commit_sha,
             app_name=build.app_name,
             content_version=build.content_version,
-            sha=build.merge_commit_sha,
             workflow=build.workflow,
         )
     except ValueError as exc:
