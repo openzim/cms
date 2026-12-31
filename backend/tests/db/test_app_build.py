@@ -718,11 +718,15 @@ def test_process_release_without_merge_commit(
         status="running",
         phase=AppBuildPhase.RELEASE.value,
         merge_commit_sha=None,
+        release_id=None,
+        release_url=None,
     )
+    build.tag = None
 
     assert db_app_build.process_app_build(build)
 
     assert build.status == "failure"
+    assert build.phase == AppBuildPhase.RELEASE.value
     assert build.error == "Build has no merged commit"
 
 
@@ -735,22 +739,23 @@ def test_process_release_value_error(
         status="running",
         phase=AppBuildPhase.RELEASE.value,
         merge_commit_sha="mergedsha",
+        release_id=None,
+        release_url=None,
     )
+    build.tag = None
     error = ValueError("Unable to find a free tag for 'phet_2026.05'")
 
-    with patch.object(
-        github_client, "create_release_on_sha", side_effect=error
-    ) as mock_create_release_on_sha:
+    with patch.object(github_client, "claim_tag", side_effect=error) as mock_claim_tag:
         assert db_app_build.process_app_build(build)
 
-    mock_create_release_on_sha.assert_called_once_with(
+    mock_claim_tag.assert_called_once_with(
         repo=build.repository,
         app_name=build.app_name,
         content_version=build.content_version,
         sha="mergedsha",
-        workflow=build.workflow,
     )
     assert build.status == "failure"
+    assert build.phase == AppBuildPhase.RELEASE.value
     assert build.error == "Unable to find a free tag for 'phet_2026.05'"
 
 
@@ -763,7 +768,10 @@ def test_process_release_success(
         status="running",
         phase=AppBuildPhase.RELEASE.value,
         merge_commit_sha="mergedsha",
+        release_id=None,
+        release_url=None,
     )
+    build.tag = None
     result = AppBuildResult(
         tag="phet_2026.05.0",
         commit_sha="mergedsha",
@@ -773,16 +781,28 @@ def test_process_release_success(
         workflow=build.workflow,
     )
 
-    with patch.object(
-        github_client, "create_release_on_sha", return_value=result
-    ) as mock_create_release_on_sha:
+    with (
+        patch.object(
+            github_client, "claim_tag", return_value="phet_2026.05.0"
+        ) as mock_claim_tag,
+        patch.object(
+            github_client, "ensure_release", return_value=result
+        ) as mock_ensure_release,
+    ):
         assert db_app_build.process_app_build(build)
 
-    mock_create_release_on_sha.assert_called_once_with(
+    mock_claim_tag.assert_called_once_with(
         repo=build.repository,
         app_name=build.app_name,
         content_version=build.content_version,
         sha="mergedsha",
+    )
+    mock_ensure_release.assert_called_once_with(
+        repo=build.repository,
+        tag="phet_2026.05.0",
+        sha="mergedsha",
+        app_name=build.app_name,
+        content_version=build.content_version,
         workflow=build.workflow,
     )
     assert build.tag == "phet_2026.05.0"
@@ -792,6 +812,74 @@ def test_process_release_success(
     assert build.events[-1].endswith(
         "Release phet_2026.05.0 created - https://github.test/release/9"
     )
+
+
+def test_process_release_reuses_claimed_tag_on_retry(
+    application: Application,
+    create_app_build: Callable[..., ApplicationBuild],
+) -> None:
+    build = create_app_build(
+        application=application,
+        status="running",
+        phase=AppBuildPhase.RELEASE.value,
+        merge_commit_sha="mergedsha",
+        tag="phet_2026.05.0",
+        release_id=None,
+        release_url=None,
+    )
+    result = AppBuildResult(
+        tag="phet_2026.05.0",
+        commit_sha="mergedsha",
+        release_id=10,
+        release_url="https://github.test/release/10",
+        repository=build.repository,
+        workflow=build.workflow,
+    )
+
+    with (
+        patch.object(github_client, "claim_tag") as mock_claim_tag,
+        patch.object(
+            github_client, "ensure_release", return_value=result
+        ) as mock_ensure_release,
+    ):
+        assert db_app_build.process_app_build(build)
+
+    mock_claim_tag.assert_not_called()
+    mock_ensure_release.assert_called_once_with(
+        repo=build.repository,
+        tag="phet_2026.05.0",
+        sha="mergedsha",
+        app_name=build.app_name,
+        content_version=build.content_version,
+        workflow=build.workflow,
+    )
+    assert build.release_id == 10
+    assert build.phase == AppBuildPhase.BUILDING.value
+
+
+def test_process_release_skips_when_release_already_recorded(
+    application: Application,
+    create_app_build: Callable[..., ApplicationBuild],
+) -> None:
+    build = create_app_build(
+        application=application,
+        status="running",
+        phase=AppBuildPhase.RELEASE.value,
+        merge_commit_sha="mergedsha",
+        tag="phet_2026.05.0",
+        release_id=11,
+        release_url="https://github.test/release/11",
+    )
+
+    with (
+        patch.object(github_client, "claim_tag") as mock_claim_tag,
+        patch.object(github_client, "ensure_release") as mock_ensure_release,
+    ):
+        assert db_app_build.process_app_build(build)
+
+    mock_claim_tag.assert_not_called()
+    mock_ensure_release.assert_not_called()
+    assert build.phase == AppBuildPhase.BUILDING.value
 
 
 def _building_build(
@@ -846,7 +934,7 @@ def _building_build(
                 "conclusion": "failure",
             },
             "failure",
-            None,
+            AppBuildPhase.BUILDING.value,
             "Build failed: failure",
             id="failure",
         ),
@@ -858,7 +946,7 @@ def _building_build(
                 "conclusion": None,
             },
             "failure",
-            None,
+            AppBuildPhase.BUILDING.value,
             "Build failed: workflow failed",
             id="unknown-conclusion",
         ),
@@ -1062,5 +1150,206 @@ def test_process_requested_opens_pull_request(
     assert build.pr_url == "https://github.test/pr/12"
     assert build.phase == AppBuildPhase.CHECKS.value
     assert build.status == "running"
-    assert "Configuration changes prepared" in build.events[-2]
-    assert "Pull request opened" in build.events[-1]
+    assert build.events[-2].endswith("Configuration changes prepared")
+    assert build.events[-1].endswith("Pull request opened - https://github.test/pr/12")
+
+
+def test_process_checks_closed_without_merging(
+    application: Application,
+    create_app_build: Callable[..., ApplicationBuild],
+) -> None:
+    build = _checks_build(create_app_build, application)
+    pull = {"merged": False, "state": "closed", "head": {"sha": "headsha"}}
+
+    with patch.object(github_client, "get_pull_request", return_value=pull):
+        assert db_app_build.process_app_build(build)
+
+    assert build.status == "failure"
+    assert build.phase == AppBuildPhase.CHECKS.value
+    assert build.error == "Pull request was closed without merging"
+
+
+def test_process_merge_closed_without_merging(
+    application: Application,
+    create_app_build: Callable[..., ApplicationBuild],
+) -> None:
+    build = _merge_build(create_app_build, application)
+    pull = {"merged": False, "state": "closed", "head": {"sha": "headsha"}}
+
+    with patch.object(github_client, "get_pull_request", return_value=pull):
+        assert db_app_build.process_app_build(build)
+
+    assert build.status == "failure"
+    assert build.phase == AppBuildPhase.MERGE.value
+    assert build.error == "Pull request was closed without merging"
+
+
+def test_retry_app_build_from_requested(
+    dbsession: OrmSession,
+    application: Application,
+    create_app_build: Callable[..., ApplicationBuild],
+    account: Account,
+) -> None:
+    build = create_app_build(
+        application=application,
+        status="failure",
+        phase=AppBuildPhase.REQUESTED.value,
+        error="Permission denied",
+        release_id=None,
+        release_url=None,
+    )
+    build.tag = None
+
+    retried = db_app_build.retry_app_build(dbsession, build, retried_by=account)
+
+    assert retried.status == "pending"
+    assert retried.phase == AppBuildPhase.REQUESTED.value
+    assert retried.error is None
+    assert retried.phase_started_at is not None
+    assert "resuming from requested" in retried.events[-1]
+
+
+def test_retry_app_build_from_merge_open_pr(
+    dbsession: OrmSession,
+    application: Application,
+    create_app_build: Callable[..., ApplicationBuild],
+    account: Account,
+) -> None:
+    build = create_app_build(
+        application=application,
+        status="failure",
+        phase=AppBuildPhase.MERGE.value,
+        pr_number=5,
+        pr_url="https://github.test/pr/5",
+        error="Failed to merge",
+        release_id=None,
+        release_url=None,
+    )
+
+    with patch.object(
+        github_client,
+        "get_pull_request",
+        return_value={"state": "open", "merged": False},
+    ):
+        retried = db_app_build.retry_app_build(dbsession, build, retried_by=account)
+
+    assert retried.status == "running"
+    assert retried.phase == AppBuildPhase.MERGE.value
+    assert retried.error is None
+    assert "resuming from merge" in retried.events[-1]
+
+
+def test_retry_app_build_rejects_closed_unmerged_pr(
+    dbsession: OrmSession,
+    application: Application,
+    create_app_build: Callable[..., ApplicationBuild],
+    account: Account,
+) -> None:
+    build = create_app_build(
+        application=application,
+        status="failure",
+        phase=AppBuildPhase.MERGE.value,
+        pr_number=5,
+        pr_url="https://github.test/pr/5",
+        error="Failed to merge",
+        release_id=None,
+        release_url=None,
+    )
+
+    with (
+        patch.object(
+            github_client,
+            "get_pull_request",
+            return_value={"state": "closed", "merged": False},
+        ),
+        pytest.raises(ValueError, match="closed without merging"),
+    ):
+        db_app_build.retry_app_build(dbsession, build, retried_by=account)
+
+    assert build.status == "failure"
+
+
+def test_retry_app_build_from_building_reruns_failed_jobs(
+    dbsession: OrmSession,
+    application: Application,
+    create_app_build: Callable[..., ApplicationBuild],
+    account: Account,
+) -> None:
+    build = _building_build(
+        create_app_build,
+        application,
+        status="failure",
+        phase=AppBuildPhase.BUILDING.value,
+        error="Build failed: failure",
+    )
+
+    with (
+        patch.object(
+            github_client,
+            "get_workflow_run",
+            return_value={"id": 55, "status": "completed", "conclusion": "failure"},
+        ),
+        patch.object(github_client, "rerun_failed_jobs") as mock_rerun,
+    ):
+        retried = db_app_build.retry_app_build(dbsession, build, retried_by=account)
+
+    mock_rerun.assert_called_once_with(repo=build.repository, run_id=55)
+    assert retried.status == "running"
+    assert retried.phase == AppBuildPhase.BUILDING.value
+    assert retried.error is None
+
+
+def test_retry_app_build_from_building_propagates_rerun_error(
+    dbsession: OrmSession,
+    application: Application,
+    create_app_build: Callable[..., ApplicationBuild],
+    account: Account,
+) -> None:
+    build = _building_build(
+        create_app_build,
+        application,
+        status="failure",
+        phase=AppBuildPhase.BUILDING.value,
+        error="Build failed: failure",
+    )
+
+    with (
+        patch.object(
+            github_client,
+            "get_workflow_run",
+            return_value={"id": 55, "status": "completed", "conclusion": "failure"},
+        ),
+        patch.object(
+            github_client,
+            "rerun_failed_jobs",
+            side_effect=ValueError("Failed to rerun failed jobs"),
+        ),
+        pytest.raises(ValueError, match="Failed to rerun failed jobs"),
+    ):
+        db_app_build.retry_app_build(dbsession, build, retried_by=account)
+
+    assert build.status == "failure"
+
+
+def test_retry_app_build_infers_legacy_null_phase(
+    dbsession: OrmSession,
+    application: Application,
+    create_app_build: Callable[..., ApplicationBuild],
+    account: Account,
+) -> None:
+    build = create_app_build(
+        application=application,
+        status="failure",
+        phase=None,
+        merge_commit_sha="mergedsha",
+        release_id=None,
+        release_url=None,
+        error="Failed to create release",
+    )
+    build.tag = None
+
+    retried = db_app_build.retry_app_build(dbsession, build, retried_by=account)
+
+    assert retried.status == "running"
+    assert retried.phase == AppBuildPhase.RELEASE.value
+    assert retried.error is None

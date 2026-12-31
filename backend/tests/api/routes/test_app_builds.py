@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from http import HTTPStatus
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,6 +12,7 @@ from cms_backend.db.app_build_permission import create_app_build_permission
 from cms_backend.db.collection_permission import create_collection_permission
 from cms_backend.db.models import (
     Account,
+    AppBuildPhase,
     Application,
     ApplicationBuild,
     Book,
@@ -19,6 +21,7 @@ from cms_backend.db.models import (
 )
 from cms_backend.roles import RoleEnum
 from cms_backend.utils.datetime import getnow
+from cms_backend.utils.github import github_client
 
 
 def test_create_app_build(
@@ -422,3 +425,225 @@ def test_create_app_build_allowed_with_build_grant(
     )
 
     assert response.status_code == HTTPStatus.CREATED
+
+
+def test_retry_app_build(
+    client: TestClient,
+    create_title: Callable[..., Title],
+    create_application: Callable[..., Application],
+    create_app_build: Callable[..., ApplicationBuild],
+    account: Account,
+    access_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Context, "app_build_stores", ["android"])
+
+    title = create_title(name="phet_mul_all", flavours=["maxi"])
+    application = create_application(
+        title=title, flavour="maxi", store="android", name="phet", enabled=True
+    )
+    build = create_app_build(
+        application=application,
+        status="failure",
+        phase=AppBuildPhase.MERGE.value,
+        pr_number=12,
+        pr_url="https://github.test/pr/12",
+        error="Failed to merge pull request #12",
+        release_id=None,
+        release_url=None,
+    )
+
+    with patch.object(
+        github_client,
+        "get_pull_request",
+        return_value={"state": "open", "merged": False},
+    ):
+        response = client.post(
+            f"/v1/app-builds/{build.id}/retry",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+
+    assert response.status_code == HTTPStatus.OK
+    data = response.json()
+    assert data["status"] == "running"
+    assert data["phase"] == "merge"
+    assert data["error"] is None
+    assert f"Retry requested by {account.display_name}" in data["events"][-1]
+
+
+def test_retry_app_build_rejects_non_failed_build(
+    client: TestClient,
+    create_title: Callable[..., Title],
+    create_application: Callable[..., Application],
+    create_app_build: Callable[..., ApplicationBuild],
+    access_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Context, "app_build_stores", ["android"])
+
+    title = create_title(name="phet_mul_all", flavours=["maxi"])
+    application = create_application(
+        title=title, flavour="maxi", store="android", name="phet", enabled=True
+    )
+    build = create_app_build(
+        application=application,
+        status="running",
+        phase=AppBuildPhase.CHECKS.value,
+    )
+
+    response = client.post(
+        f"/v1/app-builds/{build.id}/retry",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+
+
+def test_retry_app_build_rejects_when_active_build_exists(
+    client: TestClient,
+    create_title: Callable[..., Title],
+    create_application: Callable[..., Application],
+    create_app_build: Callable[..., ApplicationBuild],
+    access_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Context, "app_build_stores", ["android"])
+
+    title = create_title(name="phet_mul_all", flavours=["maxi"])
+    application = create_application(
+        title=title, flavour="maxi", store="android", name="phet", enabled=True
+    )
+    failed = create_app_build(
+        application=application,
+        status="failure",
+        phase=AppBuildPhase.REQUESTED.value,
+        build=0,
+    )
+    create_app_build(
+        application=application,
+        status="running",
+        phase=AppBuildPhase.CHECKS.value,
+        build=1,
+    )
+
+    response = client.post(
+        f"/v1/app-builds/{failed.id}/retry",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+
+    assert response.status_code == HTTPStatus.CONFLICT
+
+
+def test_retry_app_build_rejects_closed_unmerged_pr(
+    client: TestClient,
+    create_title: Callable[..., Title],
+    create_application: Callable[..., Application],
+    create_app_build: Callable[..., ApplicationBuild],
+    access_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Context, "app_build_stores", ["android"])
+
+    title = create_title(name="phet_mul_all", flavours=["maxi"])
+    application = create_application(
+        title=title, flavour="maxi", store="android", name="phet", enabled=True
+    )
+    build = create_app_build(
+        application=application,
+        status="failure",
+        phase=AppBuildPhase.MERGE.value,
+        pr_number=12,
+        pr_url="https://github.test/pr/12",
+        release_id=None,
+        release_url=None,
+    )
+
+    with patch.object(
+        github_client,
+        "get_pull_request",
+        return_value={"state": "closed", "merged": False},
+    ):
+        response = client.post(
+            f"/v1/app-builds/{build.id}/retry",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert "closed without merging" in response.json()["message"]
+
+
+def test_retry_app_build_reruns_failed_workflow_jobs(
+    client: TestClient,
+    create_title: Callable[..., Title],
+    create_application: Callable[..., Application],
+    create_app_build: Callable[..., ApplicationBuild],
+    access_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Context, "app_build_stores", ["android"])
+
+    title = create_title(name="phet_mul_all", flavours=["maxi"])
+    application = create_application(
+        title=title, flavour="maxi", store="android", name="phet", enabled=True
+    )
+    build = create_app_build(
+        application=application,
+        status="failure",
+        phase=AppBuildPhase.BUILDING.value,
+        run_id=77,
+        run_url="https://github.test/run/77",
+        error="Build failed: failure",
+    )
+
+    with (
+        patch.object(
+            github_client,
+            "get_workflow_run",
+            return_value={"id": 77, "status": "completed", "conclusion": "failure"},
+        ),
+        patch.object(github_client, "rerun_failed_jobs") as mock_rerun,
+    ):
+        response = client.post(
+            f"/v1/app-builds/{build.id}/retry",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+
+    assert response.status_code == HTTPStatus.OK
+    mock_rerun.assert_called_once_with(repo=build.repository, run_id=77)
+    data = response.json()
+    assert data["status"] == "running"
+    assert data["phase"] == "building"
+
+
+def test_retry_app_build_forbidden_without_build_grant(
+    client: TestClient,
+    dbsession: OrmSession,
+    create_title: Callable[..., Title],
+    create_application: Callable[..., Application],
+    create_app_build: Callable[..., ApplicationBuild],
+    create_collection: Callable[..., Collection],
+    create_account: Callable[..., Account],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Context, "app_build_stores", ["android"])
+
+    title = create_title(name="phet_mul_all", flavours=["maxi"])
+    application = create_application(
+        title=title, flavour="maxi", store="android", name="phet", enabled=True
+    )
+    build = create_app_build(
+        application=application,
+        status="failure",
+        phase=AppBuildPhase.REQUESTED.value,
+    )
+    collection = create_collection(title_ids_with_paths=[(title.id, "other")])
+    editor = create_account(permission=RoleEnum.COLLECTION_EDITOR)
+    create_collection_permission(dbsession, collection.id, editor.id)
+    token = generate_access_token(issue_time=getnow(), account_id=str(editor.id))
+
+    response = client.post(
+        f"/v1/app-builds/{build.id}/retry",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == HTTPStatus.FORBIDDEN

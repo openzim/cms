@@ -280,3 +280,43 @@ def cancel_app_build(
         raise BadRequestError(f"Build is already {build.status}")
     db_app_build.cancel_app_build(session, build, cancelled_by=current_account)
     return db_app_build.create_app_build_schema(build)
+
+
+@router.post(
+    "/{build_id}/retry",
+    dependencies=[Depends(require_permission(namespace="app_build", name="create"))],
+)
+def retry_app_build(
+    build_id: Annotated[UUID, Path()],
+    current_account: Annotated[Account, Depends(get_current_account)],
+    session: Annotated[OrmSession, Depends(gen_dbsession)],
+) -> ApplicationBuildSchema:
+    """Retry a failed build from the phase where it failed."""
+    build = db_app_build.get_build(session, build_id=build_id)
+    if not db_app_build_permission.can_build(
+        session, current_account, build.application.title_id
+    ):
+        raise ForbiddenError(
+            "You do not have permission to build applications for this title"
+        )
+    if build.store not in Context.app_build_stores:
+        raise BadRequestError(f"Build store '{build.store}' is not enabled")
+    if not build.application.enabled:
+        raise BadRequestError(f"{build.store} build is not enabled")
+    if build.status != "failure":
+        raise BadRequestError(
+            f"Only failed builds can be retried (current status: {build.status})"
+        )
+    if (
+        db_app_build.get_active_app_build_or_none(
+            session,
+            application_id=build.application_id,
+        )
+        is not None
+    ):
+        raise RecordAlreadyExistsError(
+            f"A build for this {build.store} app is already in progress"
+        )
+
+    db_app_build.retry_app_build(session, build, retried_by=current_account)
+    return db_app_build.create_app_build_schema(build)

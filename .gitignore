@@ -141,3 +141,4 @@ scripts/*csv
 *.vim
 docker-compose.override.yml
 id_ed25519*
+.vscode
